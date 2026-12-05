@@ -1,5 +1,5 @@
 let hpData = [];
-let currentEdition = 'US'; // 'US' or 'UK'
+let currentEdition = 'UK'; // 'US' or 'UK'
 let bookStartPages = {};   // Stores the first page_number for each source so clicking a title jumps straight to its section
 
 // Seven books, switched between the US and UK editions.
@@ -40,7 +40,18 @@ const TWEET_SOURCES = Array.from(
 
 // Only these source IDs can enter the search data. Interviews and Original
 // Writings remain excluded, but all original JKR tweet categories are retained.
+const COMPANION_DATA = window.BOOK_DATA || {works: [], editions: {}, records: [], changes: {}, pairs: []};
+const COMPANION_EDITIONS = new Map(Object.entries(COMPANION_DATA.editions).filter(([id,e]) => e.searchable && COMPANION_DATA.works.some(w => w.id === e.work_id)));
+const COMPANION_RECORDS = COMPANION_DATA.records.filter(r => r.searchable && COMPANION_EDITIONS.has(r.edition_id));
+const WEB_DATA = window.WEB_WRITINGS_DATA || {articles:[],records:[],changes:{}};
+const WEB_ARTICLES = new Map(WEB_DATA.articles.map(a=>[a.id,a]));
+const WEB_EDITIONS = new Map(WEB_DATA.articles.flatMap(a=>Object.entries(a.versions).filter(([,v])=>v.available).map(([mode,v])=>[v.search_id,{...v,mode,title:a.title,article_id:a.id}])));
+const WEB_RECORDS = WEB_DATA.records.map(r=>({...r,display_book:r.edition_mode==='current'?'Original Writings':'Historical Pottermore',book:WEB_ARTICLES.get(r.article_id).versions[r.edition_mode].search_id}));
+let databasesReady = false;
+let hasRunSearch = false;
 const ALLOWED_SOURCES = new Set([
+    ...COMPANION_EDITIONS.keys(),
+    ...WEB_EDITIONS.keys(),
     ...HP_EDITION_SLOTS.US.map(slot => slot.value),
     ...HP_EDITION_SLOTS.UK.map(slot => slot.value),
     ...EXTRA_SOURCES,
@@ -122,7 +133,14 @@ const pdfFiles = {
     "Random Questions - Mooncalfs, New books, Newt's travelling methods, canon, sequels, fanart, shiping, Ilvermorny houses, and Legimency": "JKR_Tweets.pdf"
 };
 
+for (const [id, edition] of COMPANION_EDITIONS) {
+    if (edition.pdf_path) pdfFiles[id] = edition.pdf_path;
+}
+
+for (const [id,edition] of WEB_EDITIONS) if (edition.pdf_path) pdfFiles[id]=edition.pdf_path;
+
 // 1. Fetch all JSON databases
+OLD_SITE.register(ALLOWED_SOURCES, pdfFiles, bookStartPages);
 function loadAllDatabases() {
     Promise.all(
         JSON_FILES.map(file =>
@@ -132,7 +150,7 @@ function loadAllDatabases() {
         )
     )
         .then(arrays => {
-            const combined = arrays.flat().filter(item =>
+            const combined = arrays.flat().concat(COMPANION_RECORDS.map(r => ({...r, display_book: r.book, book: r.edition_id})),WEB_RECORDS).filter(item =>
                 item && typeof item.book === 'string' &&
                 resolveSourceName(item.book) !== null
             );
@@ -146,12 +164,12 @@ function loadAllDatabases() {
                 const c = (item.chapter || "").replace(/\s+/g, " ").trim();
                 // Keep line breaks inside an exchange. Each JSON object stays
                 // ONE search record, but its individual tweets stay separate.
-                const t = String(item.text_content || "")
+                const t = WEB_EDITIONS.has(b) ? String(item.text_content || "") : String(item.text_content || "")
                     .replace(/\r\n?/g, "\n")
                     .replace(/[^\S\n]+/g, " ")
                     .replace(/ *\n */g, "\n")
                     .trim();
-                const key = `${b}|${item.page_number}|${item.paragraph_id}|${t.slice(0, 40)}`;
+                const key = item.record_id && (COMPANION_EDITIONS.has(b) || WEB_EDITIONS.has(b)) ? item.record_id : `${b}|${item.page_number}|${item.paragraph_id}|${t.slice(0, 40)}`;
                 if (!seen.has(key)) {
                     seen.add(key);
                     unique.push({ ...item, book: b, chapter: c, text_content: t });
@@ -165,7 +183,9 @@ function loadAllDatabases() {
                 }
             }
 
-            hpData = unique;
+            hpData = unique.concat(OLD_SITE.records());
+            OLD_SITE.register(ALLOWED_SOURCES, pdfFiles, bookStartPages);
+            databasesReady = true;
             decorateSourceLabelsForPdfLinks();
             console.log(`Database loaded successfully! ${hpData.length} paragraphs ready to search.`);
         })
@@ -202,6 +222,17 @@ function decorateSourceLabelsForPdfLinks() {
 }
 
 loadAllDatabases();
+// Individual edition selections are independent of the seven-novel UK/US switch.
+document.querySelectorAll('.companion-edition').forEach(select => {
+    select.addEventListener('change', () => {
+        const row = select.closest('.companion-row');
+        const cb = row.querySelector('input[type="checkbox"]');
+        cb.value = select.value;
+        decorateSourceLabelsForPdfLinks();
+        updateMobileSourceCount();
+        if (hasRunSearch && databasesReady) performSearch();
+    });
+});
 
 // 2. Grab HTML elements
 const searchBtn = document.getElementById('search-btn');
@@ -227,7 +258,135 @@ const sourcePicker = document.querySelector('.source-picker');
 const advancedFilters = document.getElementById('advanced-filters');
 const searchPanel = document.querySelector('.search-panel');
 
+// Category navigation is independent of search selection. Add a new data-category
+// to #source-checkboxes and it automatically receives a tab and bulk controls.
+const sourceCategoryTabs = document.getElementById('source-category-tabs');
+const sourceCategoryRoot = document.getElementById('source-checkboxes');
+const sourceCategories = [];
+let activeSourceCategory = null;
+function categoryCheckboxes(category) {
+    return Array.from(category.querySelectorAll('input[type="checkbox"]')).filter(cb => !cb.disabled);
+}
+function sourceGroupKey(cb) {
+    // Current edition controls use one checkbox per work. This optional group
+    // key also protects future categories that expose separate edition inputs.
+    return cb.dataset.editionGroup || (cb.dataset.hpSlot !== undefined ? 'hp:' + cb.dataset.hpSlot : cb.dataset.companionWork ? 'companion:' + cb.dataset.companionWork : cb.dataset.webWork ? 'web:' + cb.dataset.webWork : null);
+}
+function setSourceChecked(cb, checked) {
+    if (cb.disabled) return;
+    if (checked) {
+        const group = sourceGroupKey(cb);
+        if (group) sourceCategoryRoot.querySelectorAll('input[type="checkbox"]').forEach(other => {
+            if (other !== cb && sourceGroupKey(other) === group) other.checked = false;
+        });
+    }
+    cb.checked = checked;
+}
+function selectSourceGroup(boxes, checked) {
+    const seen = new Set();
+    // Retain the already selected edition in future multi-input edition groups.
+    const ordered = checked ? [...boxes].sort((a,b) => Number(b.checked)-Number(a.checked)) : boxes;
+    for (const cb of ordered) {
+        const group = sourceGroupKey(cb);
+        if (checked && group && seen.has(group)) continue;
+        if (group) seen.add(group);
+        setSourceChecked(cb, checked);
+    }
+    updateMobileSourceCount();
+}
+function getSelectedSources() {
+    const seenGroups = new Set();
+    const selected = new Set();
+    for (const cb of sourceCategoryRoot.querySelectorAll('input[type="checkbox"]:checked')) {
+        if (cb.disabled || !ALLOWED_SOURCES.has(cb.value)) continue;
+        const group = sourceGroupKey(cb);
+        if (group && seenGroups.has(group)) continue;
+        if (group) seenGroups.add(group);
+        selected.add(cb.value);
+    }
+    return Array.from(selected);
+}
+function updateCategoryCounts() {
+    for (const entry of sourceCategories) {
+        const boxes = categoryCheckboxes(entry.category);
+        const checked = boxes.filter(cb => cb.checked).length;
+        entry.count.textContent = `${checked}/${boxes.length}`;
+        entry.status.textContent = `${checked} of ${boxes.length} selected`;
+        entry.select.disabled = !boxes.some(cb => !cb.checked);
+        entry.clear.disabled = checked === 0;
+    }
+}
+function showSourceCategory(entry, focus = false) {
+    activeSourceCategory = entry;
+    for (const item of sourceCategories) {
+        const active = item === entry;
+        item.panel.hidden = !active;
+        item.tab.setAttribute('aria-selected', String(active));
+        item.tab.tabIndex = active ? 0 : -1;
+    }
+    const edition = document.querySelector('.edition-selector');
+    if (edition) edition.hidden = !entry.category.querySelector('[data-hp-slot]');
+    if (focus) entry.tab.focus();
+}
+function initSourceCategories() {
+    if (!sourceCategoryTabs || !sourceCategoryRoot) return;
+    const categories = [...sourceCategoryRoot.querySelectorAll('[data-category]')];
+    for (const [index, category] of categories.entries()) {
+        const name = category.dataset.category;
+        const panel = document.createElement('section');
+        panel.className = 'source-category-panel';
+        panel.id = `source-category-panel-${index}`;
+        panel.setAttribute('role', 'tabpanel');
+        const originalWrapper = category.closest('details.collapsible-section');
+        const content = originalWrapper || category;
+        content.before(panel);
+        const controls = document.createElement('div');
+        controls.className = 'category-bulk-actions';
+        const select = document.createElement('button');
+        const clear = document.createElement('button');
+        for (const button of [select, clear]) {button.type='button';button.className='action-btn';}
+        select.textContent='Select all'; clear.textContent='Clear all';
+        select.setAttribute('aria-label', `Select all in ${name}`);
+        clear.setAttribute('aria-label', `Clear all in ${name}`);
+        const status=document.createElement('span'); status.className='category-selection-status';status.setAttribute('aria-live','polite');
+        controls.append(select,clear,status); panel.append(controls,content);
+        if (originalWrapper) {originalWrapper.open=true;originalWrapper.classList.add('tabbed-source-content');}
+        const tab=document.createElement('button');tab.type='button';tab.className='source-category-tab';tab.id=`source-category-tab-${index}`;
+        tab.setAttribute('role','tab');tab.setAttribute('aria-controls',panel.id);panel.setAttribute('aria-labelledby',tab.id);
+        const title=document.createElement('span');title.textContent=name;
+        const count=document.createElement('span');count.className='category-tab-count';
+        tab.append(title,count);sourceCategoryTabs.append(tab);
+        const entry={category,panel,tab,count,status,select,clear};sourceCategories.push(entry);
+        tab.addEventListener('click',()=>showSourceCategory(entry));
+        tab.addEventListener('keydown',event=>{
+            const keys=['ArrowLeft','ArrowRight','Home','End'];if(!keys.includes(event.key))return;event.preventDefault();
+            let n=sourceCategories.indexOf(entry);n=event.key==='Home'?0:event.key==='End'?sourceCategories.length-1:(n+(event.key==='ArrowRight'?1:-1)+sourceCategories.length)%sourceCategories.length;
+            showSourceCategory(sourceCategories[n],true);
+        });
+        select.addEventListener('click',()=>selectSourceGroup(categoryCheckboxes(category),true));
+        clear.addEventListener('click',()=>selectSourceGroup(categoryCheckboxes(category),false));
+        // On opening the site only the main novels/prequel/screenplays are checked.
+        for (const cb of categoryCheckboxes(category)) cb.checked = name === 'BOOKS & SCREENPLAYS';
+    }
+    if(sourceCategories.length) showSourceCategory(sourceCategories[0]);
+    updateCategoryCounts();
+}
+initSourceCategories();
+function setWebEdition(select,mode){
+    const a=WEB_ARTICLES.get(select.dataset.article); if(!a)return;
+    const actual=a.versions[mode]?.available?mode:(mode==='current'?'historical':'current');
+    select.value=actual;
+    select.closest('.web-writing-row').querySelector('input[type="checkbox"]').value=a.versions[actual].search_id;
+}
+function refreshWebSelection(){decorateSourceLabelsForPdfLinks();updateMobileSourceCount();if(hasRunSearch&&databasesReady)performSearch();}
+const webSelects=[...document.querySelectorAll('.web-writing-edition')];
+for(const select of webSelects)select.addEventListener('change',()=>{setWebEdition(select,select.value);refreshWebSelection()});
+document.getElementById('web-edition-mode')?.addEventListener('change',e=>{for(const select of webSelects)setWebEdition(select,e.target.value);refreshWebSelection()});
+document.getElementById('web-title-filter')?.addEventListener('input',e=>{const q=e.target.value.toLowerCase().trim();for(const select of webSelects)select.closest('.web-writing-row').hidden=!WEB_ARTICLES.get(select.dataset.article).title.toLowerCase().includes(q)});
+
+
 function updateMobileSourceCount() {
+    updateCategoryCounts();
     const total = document.querySelectorAll('#source-checkboxes input[type="checkbox"]:checked').length;
     const badge = document.getElementById('mobile-source-count');
     if (badge) badge.textContent = String(total);
@@ -251,6 +410,8 @@ updateMobileSourceCount();
 // US / UK Edition Switcher Logic
 function switchBookEdition(edition) {
     currentEdition = edition;
+    if (editionUsBtn) editionUsBtn.setAttribute('aria-pressed', String(edition === 'US'));
+    if (editionUkBtn) editionUkBtn.setAttribute('aria-pressed', String(edition === 'UK'));
     const slots = HP_EDITION_SLOTS[edition];
 
     document.querySelectorAll('input[data-hp-slot]').forEach(input => {
@@ -292,9 +453,11 @@ function switchBookEdition(edition) {
 }
 
 if (editionUsBtn && editionUkBtn) {
-    editionUsBtn.addEventListener('click', () => switchBookEdition('US'));
-    editionUkBtn.addEventListener('click', () => switchBookEdition('UK'));
+    editionUsBtn.addEventListener('click', () => {switchBookEdition('US'); if(hasRunSearch && databasesReady) performSearch();});
+    editionUkBtn.addEventListener('click', () => {switchBookEdition('UK'); if(hasRunSearch && databasesReady) performSearch();});
 }
+
+switchBookEdition('UK');
 
 // 3. Listeners
 searchBtn.addEventListener('click', performSearch);
@@ -306,18 +469,16 @@ mainSearch.addEventListener('keypress', function (e) {
 // Fantastic Beasts, the prequel and JKR tweets are deselected.
 selectBooksBtn.addEventListener('click', () => {
     document.querySelectorAll('#source-checkboxes input[type="checkbox"]').forEach(cb => {
-        cb.checked = cb.hasAttribute('data-hp-slot');
+        setSourceChecked(cb, cb.hasAttribute('data-hp-slot'));
     });
     updateMobileSourceCount();
 });
 
 checkAllBtn.addEventListener('click', () => {
-    document.querySelectorAll('#source-checkboxes input[type="checkbox"]').forEach(cb => cb.checked = true);
-    updateMobileSourceCount();
+    selectSourceGroup(Array.from(sourceCategoryRoot.querySelectorAll('input[type="checkbox"]')), true);
 });
 uncheckAllBtn.addEventListener('click', () => {
-    document.querySelectorAll('#source-checkboxes input[type="checkbox"]').forEach(cb => cb.checked = false);
-    updateMobileSourceCount();
+    selectSourceGroup(Array.from(sourceCategoryRoot.querySelectorAll('input[type="checkbox"]')), false);
 });
 
 // Checkbox Drag-to-Toggle + Click-Source-Name-to-Open-PDF Logic
@@ -328,7 +489,10 @@ let handledByDragMouse = false;
 
 if (sourceCheckboxesContainer) {
     sourceCheckboxesContainer.style.userSelect = 'none';
-    sourceCheckboxesContainer.addEventListener('change', updateMobileSourceCount);
+    sourceCheckboxesContainer.addEventListener('change', event => {
+        if (event.target.matches('input[type="checkbox"]')) setSourceChecked(event.target,event.target.checked);
+        updateMobileSourceCount();
+    });
 
     // 1. Mousedown on the CHECKBOX SQUARE starts drag-to-check / uncheck
     sourceCheckboxesContainer.addEventListener('mousedown', (e) => {
@@ -340,7 +504,7 @@ if (sourceCheckboxesContainer) {
             isDraggingCheckboxes = true;
             handledByDragMouse = true;
             dragTargetState = !checkbox.checked;
-            checkbox.checked = dragTargetState;
+            setSourceChecked(checkbox, dragTargetState);
             updateMobileSourceCount();
             e.preventDefault();
         }
@@ -354,7 +518,7 @@ if (sourceCheckboxesContainer) {
 
         const checkbox = label.querySelector('input[type="checkbox"]');
         if (checkbox) {
-            checkbox.checked = dragTargetState;
+            setSourceChecked(checkbox, dragTargetState);
             updateMobileSourceCount();
         }
     });
@@ -382,7 +546,7 @@ if (sourceCheckboxesContainer) {
             e.preventDefault();
             const checkbox = label.querySelector('input[type="checkbox"]');
             if (checkbox) {
-                checkbox.checked = !checkbox.checked;
+                setSourceChecked(checkbox, !checkbox.checked);
                 updateMobileSourceCount();
             }
             return;
@@ -460,12 +624,53 @@ function applyHighlighting(text, query, exact, isExactMatch) {
     return output + escapeResultText(text.slice(previous));
 }
 
+function sameSearchSource(a, b) {
+    return a.book === b.book && (!COMPANION_EDITIONS.has(a.book) || a.chapter === b.chapter);
+}
+function attrEscape(value) {
+    return escapeResultText(value ?? '').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function webWritingNote(record){
+    const v=WEB_EDITIONS.get(record.book);if(!v)return '';
+    const quote=t=>t?`“${escapeResultText(t)}”`:'[absent]';
+    const ids=[...new Set([...(record.change_ids||[]),...(record.adjacent_change_ids||[])])];
+    const a=WEB_ARTICLES.get(record.article_id);const other=v.mode==='current'?'historical':'current';const alt=a.versions[other];
+    const source=v.source_url?`<a href="${attrEscape(v.source_url)}" target="_blank" rel="noopener noreferrer">Source ↗</a>`:'';
+    const caution=v.provenance==='user_supplied_reddit_transcription_unverified'?' · Unverified fan transcription; check original before citing.':'';
+    const meta=`<p>${v.mode==='current'?'Current official export':'Historical Pottermore'}${v.date?' · '+escapeResultText(v.date):''}${caution} ${source}${a.comparison_url?` · <a href="${attrEscape(a.comparison_url)}" target="_blank" rel="noopener noreferrer">Compare versions ↗</a>`:''}</p>`;
+    const lines=ids.map(id=>{const c=WEB_DATA.changes[id];if(!c)return '';const adjacent=(record.adjacent_change_ids||[]).includes(id)&&!(record.change_ids||[]).includes(id);const here=v.mode==='current'?c.current_text:c.historical_text;const there=v.mode==='current'?c.historical_text:c.current_text;
+    const label=`${other==='current'?'Current':'Historical'}${alt.date?' · '+alt.date:''} · ${c.kind} · automatic, unreviewed${adjacent?' · adjacent passage':''}`;
+    const body=`${quote(here)} → ${quote(there)}`;return (here.length+there.length>320)?`<details><summary>${escapeResultText(label)}</summary><p>${body}</p></details>`:`<p>${escapeResultText(label)}: ${body}</p>`;}).join('');
+    return `<div class="companion-notes web-writing-notes">${meta}${lines}</div>`;
+}
+
+function companionNote(record) {
+    if (!COMPANION_EDITIONS.has(record.book)) return '';
+    const notes = [...new Set(record.change_ids || [])].map(id => COMPANION_DATA.changes[id]).filter(Boolean).sort((a,b) => Number(b.quality === "EPUB wording comparison") - Number(a.quality === "EPUB wording comparison"));
+    if (!notes.length) return '';
+    const quote = (t) => t ? `“${escapeResultText(t)}”` : '∅';
+    const item = c => {
+        const a = c.a_record_ids.includes(record.record_id);
+        const other = a ? c.b_edition : c.a_edition;
+        const here = a ? c.a_text : c.b_text;
+        const there = a ? c.b_text : c.a_text;
+        const anchor = a ? c.a_anchor_only : c.b_anchor_only;
+        const label = COMPANION_DATA.editions[other]?.label || other;
+        const url = 'Book_Edition_Comparison.html?pair=' + encodeURIComponent(c.pair_id) + '&change=' + encodeURIComponent(c.id);
+        const confirmed = c.quality === 'EPUB wording comparison';
+        const line = `<a href="${attrEscape(url)}" target="_blank" rel="noopener noreferrer">${escapeResultText(label)} ↗</a> · ${confirmed ? 'Text difference' : 'Unverified comparison'}${anchor ? ' · adjacent passage' : ''}: ${quote(here)} → ${quote(there)}`;
+        return here.length + there.length > 320 ? `<details class="companion-long-change"><summary>${escapeResultText(label)} · ${confirmed ? 'Text difference' : 'Unverified comparison'}${anchor ? ' · adjacent passage' : ''}</summary><p>${line}</p></details>` : `<p>${line}</p>`;
+    };
+    return `<div class="companion-notes" aria-label="Edition differences">${notes.slice(0,3).map(item).join('')}${notes.length>3?`<details class="companion-more-changes"><summary>${notes.length-3} more edition differences</summary>${notes.slice(3).map(item).join('')}</details>`:''}</div>`;
+}
+
 // Search operates on one JSON record per tweet exchange, but rendering breaks
 // each message into its own paragraph INSIDE the same result card.
 function renderResultText(startIndex, endIndex, query, exact, isExactMatch) {
     const rendered = [];
     for (let k = startIndex; k <= endIndex; k++) {
         const record = hpData[k];
+        if (record.old_site) { rendered.push(OLD_SITE.render(record, query, exact, isExactMatch)); continue; }
         const isTweet = TWEET_SOURCE_SET.has(record.book);
         const lines = String(record.text_content || '').split(/\n+/).filter(line => line.trim());
         const paragraphs = lines.map(line =>
@@ -475,7 +680,7 @@ function renderResultText(startIndex, endIndex, query, exact, isExactMatch) {
         ).join('');
         rendered.push(
             '<div class="archive-record' + (isTweet ? ' archive-tweet-exchange' : '') + '">' +
-            paragraphs +
+            paragraphs + (record.ocr_review ? '<p class="companion-notes" style="font-size:.78em;opacity:.75">Scan transcription: '+escapeResultText(record.ocr_review)+'; verify the PDF before quoting.</p>' : '') + companionNote(record) + webWritingNote(record) +
             '</div>'
         );
     }
@@ -484,13 +689,18 @@ function renderResultText(startIndex, endIndex, query, exact, isExactMatch) {
 
 // 4. Core Search Logic
 function performSearch() {
+    if (!databasesReady) {
+        resultsPanel.textContent = 'Loading the databases. Please search again when loading is complete.';
+        return;
+    }
+    hasRunSearch = true;
     const query = normalizeText(mainSearch.value.toLowerCase());
     const exact = normalizeText(exactPhrase.value.toLowerCase());
     const without = normalizeText(withoutWord.value.toLowerCase());
     const scope = parseInt(searchScope.value);
     const isExactMatch = exactWordToggle.checked;
     const mode = searchMode.value;
-    const selectedSources = Array.from(document.querySelectorAll('#source-checkboxes input[type="checkbox"]:checked')).map(cb => cb.value).filter(source => ALLOWED_SOURCES.has(source));
+    const selectedSources = getSelectedSources();
 
     resultsPanel.innerHTML = '<p style="padding: 20px;">Searching archive...</p>';
 
@@ -514,7 +724,7 @@ function performSearch() {
         let j = i + 1;
         let paragraphsAdded = 1;
 
-        while (paragraphsAdded < scope && j < hpData.length && hpData[j].book === hpData[i].book) {
+        while (paragraphsAdded < scope && j < hpData.length && OLD_SITE.same(hpData[j], hpData[i]) && sameSearchSource(hpData[j], hpData[i])) {
             combinedText += " \n " + hpData[j].text_content;
             j++;
             paragraphsAdded++;
@@ -570,6 +780,7 @@ function performSearch() {
         if (match) {
             results.push({
                 book: hpData[i].book,
+                display_book: hpData[i].display_book || hpData[i].book,
                 chapter: hpData[i].chapter,
                 page_number: hpData[i].page_number,
                 startIndex: i,
@@ -591,7 +802,7 @@ function displayResults(results, query, exact, isExactMatch) {
         return;
     }
 
-    let matchCounts = {};
+    let matchCounts = Object.create(null);
 
     if (query) {
         const words = query.split(/\s+/);
@@ -623,7 +834,7 @@ function displayResults(results, query, exact, isExactMatch) {
     });
 
     let breakdownHTML = Object.keys(matchCounts)
-        .map(term => `<span style="color: var(--text-main);">"${term}"</span>: ${matchCounts[term]}`)
+        .map(term => `<span style="color: var(--text-main);">"${escapeResultText(term)}"</span>: ${matchCounts[term]}`)
         .join(' &nbsp;|&nbsp; ');
 
     const countMessage = document.createElement('p');
@@ -640,7 +851,7 @@ function displayResults(results, query, exact, isExactMatch) {
         const card = document.createElement('div');
         card.className = 'result-card';
 
-        const fileName = pdfFiles[result.book];
+        const fileName = hpData[result.startIndex].pdf_path || pdfFiles[result.book];
         let pdfButtonHTML = '';
 
         if (fileName) {
@@ -653,16 +864,17 @@ function displayResults(results, query, exact, isExactMatch) {
 
             const validPage = Number(result.page_number);
             const pageNum = Number.isInteger(validPage) && validPage > 0 ? validPage : 1;
+            const unknownPage = COMPANION_EDITIONS.has(result.book) && !(Number.isInteger(validPage) && validPage > 0);
             const pdfUrl = `${fileName}#page=${pageNum}&search=${encodeURIComponent(searchTerm)}`;
 
-            pdfButtonHTML = `<a href="${encodeURI(fileName)}#page=${pageNum}&search=${encodeURIComponent(searchTerm)}" target="_blank" rel="noopener noreferrer" class="action-btn pdf-action" style="background-color: var(--accent-color); color: #fff;"><span class="desktop-label">Open in PDF</span><span class="mobile-label">PDF ↗</span></a>`;
+            pdfButtonHTML = `<a href="${encodeURI(fileName)}#page=${pageNum}&search=${encodeURIComponent(searchTerm)}" target="_blank" rel="noopener noreferrer" class="action-btn pdf-action" style="background-color: var(--accent-color); color: #fff;"><span class="desktop-label">${unknownPage ? "Open PDF (page unverified)" : "Open in PDF"}</span><span class="mobile-label">PDF ↗</span></a>`;
         }
 
         card.innerHTML = `
             <div class="result-meta">
-                <span class="book-title">${escapeResultText(result.book)}</span><span class="meta-separator" aria-hidden="true">|</span>
+                <span class="book-title">${escapeResultText(result.display_book || result.book)}${COMPANION_EDITIONS.has(result.book) ? ' · ' + escapeResultText(COMPANION_EDITIONS.get(result.book).label) : ''}</span><span class="meta-separator" aria-hidden="true">|</span>
                 <span class="chapter-title">${escapeResultText(result.chapter || '')}</span><span class="meta-separator" aria-hidden="true">|</span>
-                <span class="page-num">Page ${escapeResultText(result.page_number)}</span>
+                <span class="page-num">${result.page_number == null && COMPANION_EDITIONS.has(result.book) ? "Page unverified" : "Page " + escapeResultText(result.page_number)}</span>
             </div>
             <div class="result-text" id="text-block-${index}">
                 ${highlightedHTML}
@@ -693,12 +905,12 @@ function expandDynamic(button, direction, query, exact, isExactMatch) {
     let startIndex = parseInt(backBtn.getAttribute('data-start'));
     let endIndex = parseInt(fwdBtn.getAttribute('data-end'));
 
-    if (direction === 'backward' && startIndex > 0) {
-        if (hpData[startIndex - 1].book === hpData[startIndex].book) {
+    if (direction === 'backward' && startIndex > 0 && OLD_SITE.same(hpData[startIndex-1],hpData[startIndex])) {
+        if (sameSearchSource(hpData[startIndex - 1], hpData[startIndex])) {
             startIndex -= 1;
         }
-    } else if (direction === 'forward' && endIndex < hpData.length - 1) {
-        if (hpData[endIndex + 1].book === hpData[endIndex].book) {
+    } else if (direction === 'forward' && endIndex < hpData.length - 1 && OLD_SITE.same(hpData[endIndex+1],hpData[endIndex])) {
+        if (sameSearchSource(hpData[endIndex + 1], hpData[endIndex])) {
             endIndex += 1;
         }
     }
@@ -742,3 +954,42 @@ function updateHighlightStyle() {
     input.addEventListener('input', updateHighlightStyle);
 });
 updateHighlightStyle();
+
+// Old JKRowling.com: switch only the chosen website witness; preserve all other data.
+OLD_SITE.bind(()=>{
+    if(!hpData.length) return;
+    hpData=hpData.filter(r=>!r.old_site).concat(OLD_SITE.records());
+    OLD_SITE.register(ALLOWED_SOURCES,pdfFiles,bookStartPages);
+    if(mainSearch.value.trim()||exactPhrase.value.trim()) performSearch();
+});
+
+
+(function removeReferenceBooks() {
+    const root = document.querySelector('#source-checkboxes');
+    if (!root) return;
+
+    const titles = [
+        'Harry Potter: A History of Magic',
+        'Harry Potter: A Journey Through a History of Magic'
+    ];
+
+    const blocks = root.querySelectorAll(
+        'div, section, article, li, p, tr, label'
+    );
+
+    [...blocks].reverse().forEach(block => {
+        const text = block.textContent.replace(/\s+/g, ' ').trim();
+
+        const matches = titles.filter(title =>
+            text.includes(title)
+        );
+
+        if (
+            matches.length === 1 &&
+            text.includes('Reference only') &&
+            !block.querySelector('input, select, button')
+        ) {
+            block.remove();
+        }
+    });
+})();
