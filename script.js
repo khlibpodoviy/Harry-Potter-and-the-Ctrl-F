@@ -496,7 +496,7 @@ if (sourceCheckboxesContainer) {
 
     // 1. Mousedown on the CHECKBOX SQUARE starts drag-to-check / uncheck
     sourceCheckboxesContainer.addEventListener('mousedown', (e) => {
-        if (e.button !== 0 || window.matchMedia('(pointer: coarse)').matches) return;
+        if (e.button !== 0) return;
 
         // Only start checkbox toggling if the user clicked the actual checkbox input
         if (e.target.matches('input[type="checkbox"]')) {
@@ -528,7 +528,7 @@ if (sourceCheckboxesContainer) {
     //    - If clicking the SOURCE NAME text: prevent checkbox toggle and open the PDF!
     sourceCheckboxesContainer.addEventListener('click', (e) => {
         // The dedicated PDF link never toggles the enclosing checkbox label.
-        if (e.target.closest('.source-pdf-link')) return;
+        if (e.target.closest('a, select, button')) return;
         const label = e.target.closest('label');
         if (!label || !sourceCheckboxesContainer.contains(label)) return;
 
@@ -536,18 +536,6 @@ if (sourceCheckboxesContainer) {
             if (handledByDragMouse) {
                 e.preventDefault();
                 handledByDragMouse = false;
-            }
-            return;
-        }
-
-        // On narrow/touch devices the entire label is a generous selection target.
-        // PDF navigation remains available through its small separate link.
-        if (window.matchMedia('(max-width: 760px), (pointer: coarse)').matches) {
-            e.preventDefault();
-            const checkbox = label.querySelector('input[type="checkbox"]');
-            if (checkbox) {
-                setSourceChecked(checkbox, !checkbox.checked);
-                updateMobileSourceCount();
             }
             return;
         }
