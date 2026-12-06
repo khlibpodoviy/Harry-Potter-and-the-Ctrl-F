@@ -202,7 +202,7 @@ function decorateSourceLabelsForPdfLinks() {
         if (pdf) {
             label.title = `Click name to open ${pdf} (Click checkbox to toggle selection)`;
             label.style.cursor = 'pointer';
-            // Source titles and the dedicated PDF link open the document on every device.
+            // Mobile labels select sources; a separate accessible link opens the PDF.
             if (!link) {
                 link = document.createElement('a');
                 link.className = 'source-pdf-link';
@@ -215,7 +215,7 @@ function decorateSourceLabelsForPdfLinks() {
             link.href = `${encodeURI(pdf)}#page=${bookStartPages[cb.value] || 1}`;
             link.setAttribute('aria-label', `Open PDF for ${cb.value}`);
         } else {
-            label.title = 'No PDF linked; click to select source';
+            label.title = 'No PDF file linked yet';
             if (link) link.remove();
         }
     });
@@ -481,93 +481,98 @@ uncheckAllBtn.addEventListener('click', () => {
     selectSourceGroup(Array.from(sourceCategoryRoot.querySelectorAll('input[type="checkbox"]')), false);
 });
 
-// Source controls: identical mouse, touch and pen behaviour.
+// Checkbox Drag-to-Toggle + Click-Source-Name-to-Open-PDF Logic
 const sourceCheckboxesContainer = document.getElementById('source-checkboxes');
-if (sourceCheckboxesContainer) {
-    const root = sourceCheckboxesContainer;
-    root.style.userSelect = 'none';
-    root.style.webkitUserSelect = 'none';
-    // Disable touch panning ONLY when the gesture starts on a source checkbox.
-    // The rest of the list remains normally scrollable.
-    const pointerStyle = document.createElement('style');
-    pointerStyle.textContent = '#source-checkboxes input[type="checkbox"] { touch-action: none; }';
-    document.head.appendChild(pointerStyle);
-    const hint = document.querySelector('.mobile-source-hint');
-    if (hint) hint.textContent = 'Tap a checkbox to select; drag from a checkbox to select several. Tap a source title or PDF ↗ to open its document.';
+let isDraggingCheckboxes = false;
+let dragTargetState = true;
+let handledByDragMouse = false;
 
-    let drag = null;
-    let suppressClick = false;
-    function checkboxAt(x, y) {
-        const hit = document.elementFromPoint(x, y);
-        if (!hit || !root.contains(hit)) return null;
-        const label = hit.closest('label');
-        return label && root.contains(label) ? label.querySelector('input[type="checkbox"]') : null;
-    }
-    function paint(cb) {
-        if (!drag || !cb || cb.disabled || drag.visited.has(cb)) return;
-        drag.visited.add(cb);
-        setSourceChecked(cb, drag.checked);
+if (sourceCheckboxesContainer) {
+    sourceCheckboxesContainer.style.userSelect = 'none';
+    sourceCheckboxesContainer.addEventListener('change', event => {
+        if (event.target.matches('input[type="checkbox"]')) setSourceChecked(event.target,event.target.checked);
         updateMobileSourceCount();
-    }
-    // Start from the real checkbox, regardless of the device's primary pointer.
-    root.addEventListener('pointerdown', e => {
-        if (drag || e.isPrimary === false || e.button !== 0) return;
-        suppressClick = false;
-        const cb = e.target.closest('input[type="checkbox"]');
-        if (!cb || cb.disabled) return;
-        drag = { id: e.pointerId, checked: !cb.checked, visited: new Set(), x: e.clientX, y: e.clientY };
-        suppressClick = true;
-        paint(cb);
-        e.preventDefault();
-        try { root.setPointerCapture(e.pointerId); } catch (_) { /* window listeners also handle uncaptured input */ }
-    }, {passive:false});
-    window.addEventListener('pointermove', e => {
-        if (!drag || e.pointerId !== drag.id) return;
-        // Sample along the movement segment so fast swipes do not skip rows.
-        const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-        const steps = Math.max(1, Math.ceil(Math.hypot(dx,dy) / 7));
-        for (let i = 1; i <= steps; i++) paint(checkboxAt(drag.x + dx*i/steps, drag.y + dy*i/steps));
-        drag.x = e.clientX; drag.y = e.clientY;
-        if (e.cancelable) e.preventDefault();
-    }, {passive:false});
-    function finishDrag(e) {
-        if (!drag || (e && e.pointerId !== drag.id)) return;
-        const id = drag.id;
-        drag = null;
-        try { if (root.hasPointerCapture(id)) root.releasePointerCapture(id); } catch (_) {}
-    }
-    window.addEventListener('pointerup', e => {
-        if (drag && e.pointerId === drag.id) paint(checkboxAt(e.clientX,e.clientY));
-        finishDrag(e);
     });
-    window.addEventListener('pointercancel', finishDrag);
-    root.addEventListener('lostpointercapture', finishDrag);
-    window.addEventListener('blur', () => finishDrag());
-    // A cancelled or completed drag may be followed by a compatibility click.
-    // Clear that guard before the next independent pointer interaction.
-    window.addEventListener('pointerdown', () => { if (!drag) suppressClick = false; }, true);
-    root.addEventListener('click', e => {
-        if (suppressClick && e.detail !== 0) {
-            suppressClick = false;
+
+    // 1. Mousedown on the CHECKBOX SQUARE starts drag-to-check / uncheck
+    sourceCheckboxesContainer.addEventListener('mousedown', (e) => {
+        if (e.button !== 0 || window.matchMedia('(pointer: coarse)').matches) return;
+
+        // Only start checkbox toggling if the user clicked the actual checkbox input
+        if (e.target.matches('input[type="checkbox"]')) {
+            const checkbox = e.target;
+            isDraggingCheckboxes = true;
+            handledByDragMouse = true;
+            dragTargetState = !checkbox.checked;
+            setSourceChecked(checkbox, dragTargetState);
+            updateMobileSourceCount();
             e.preventDefault();
-            e.stopImmediatePropagation();
+        }
+    });
+
+    // 2. While dragging after clicking a checkbox, sweeping over rows toggles their checkboxes
+    sourceCheckboxesContainer.addEventListener('mouseover', (e) => {
+        if (!isDraggingCheckboxes) return;
+        const label = e.target.closest('label');
+        if (!label || !sourceCheckboxesContainer.contains(label)) return;
+
+        const checkbox = label.querySelector('input[type="checkbox"]');
+        if (checkbox) {
+            setSourceChecked(checkbox, dragTargetState);
+            updateMobileSourceCount();
+        }
+    });
+
+    // 3. Click handler:
+    //    - If clicking the checkbox square: prevent double-toggle from mousedown
+    //    - If clicking the SOURCE NAME text: prevent checkbox toggle and open the PDF!
+    sourceCheckboxesContainer.addEventListener('click', (e) => {
+        // The dedicated PDF link never toggles the enclosing checkbox label.
+        if (e.target.closest('.source-pdf-link')) return;
+        const label = e.target.closest('label');
+        if (!label || !sourceCheckboxesContainer.contains(label)) return;
+
+        if (e.target.matches('input[type="checkbox"]')) {
+            if (handledByDragMouse) {
+                e.preventDefault();
+                handledByDragMouse = false;
+            }
             return;
         }
-        // Native links, selects, buttons and keyboard checkbox activation keep their normal behaviour.
-        if (e.target.closest('a, select, button, input, textarea, summary')) return;
-        const label = e.target.closest('label');
-        if (!label || !root.contains(label)) return;
-        const cb = label.querySelector('input[type="checkbox"]');
-        if (!cb) return;
-        const fileName = pdfFiles[cb.value];
-        if (!fileName) return; // Native label selection for sources with no PDF.
-        e.preventDefault();
-        const startPage = bookStartPages[cb.value] || 1;
-        window.open(`${encodeURI(fileName)}#page=${startPage}`, '_blank', 'noopener,noreferrer');
-    }, true);
-    root.addEventListener('change', e => {
-        if (e.target.matches('input[type="checkbox"]')) setSourceChecked(e.target, e.target.checked);
-        updateMobileSourceCount();
+
+        // On narrow/touch devices the entire label is a generous selection target.
+        // PDF navigation remains available through its small separate link.
+        if (window.matchMedia('(max-width: 760px), (pointer: coarse)').matches) {
+            e.preventDefault();
+            const checkbox = label.querySelector('input[type="checkbox"]');
+            if (checkbox) {
+                setSourceChecked(checkbox, !checkbox.checked);
+                updateMobileSourceCount();
+            }
+            return;
+        }
+
+        // Desktop keeps the existing click-title-to-open-PDF behaviour.
+        e.preventDefault(); // Stop <label> from toggling the checkbox
+
+        const checkbox = label.querySelector('input[type="checkbox"]');
+        if (!checkbox) return;
+
+        const bookName = checkbox.value;
+        const fileName = pdfFiles[bookName];
+
+        if (fileName) {
+            const startPage = bookStartPages[bookName] || 1;
+            const pdfUrl = `${fileName}#page=${startPage}`;
+            window.open(pdfUrl, '_blank');
+        } else {
+            alert(`No PDF is currently linked for "${bookName}".`);
+        }
+    });
+
+    window.addEventListener('mouseup', () => {
+        isDraggingCheckboxes = false;
+        setTimeout(() => { handledByDragMouse = false; }, 0);
     });
 }
 
